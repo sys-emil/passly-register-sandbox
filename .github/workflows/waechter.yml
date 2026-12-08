@@ -78,20 +78,39 @@ jobs:
             git commit -q -m "Bezeugt: Stand $(sed -n 2p checkpoint)"
           fi
 
+      # Vor dem Zeitstempel: der geprüfte und bezeugte Stand darf nicht an einem
+      # fremden Dienst hängen bleiben.
+      - name: Hochladen
+        run: git push -q
+
+      # FreeTSA antwortet auch bei einer Ablehnung mit HTTP 200, deshalb zählt
+      # erst die bestandene Prüfung als Erfolg. Ohne Zeitstempel bleibt der Lauf
+      # grün (nächster Lauf versucht es erneut), rot erst, wenn der letzte mehr
+      # als sieben Tage alt ist.
       - name: Zeitstempel (einmal am Tag)
         run: |
           tag=$(date -u +%F)
           [ -f "zeitstempel/$tag.tsr" ] && exit 0
-          cp checkpoint "zeitstempel/$tag.checkpoint"
-          openssl ts -query -data "zeitstempel/$tag.checkpoint" -sha256 -cert -out /tmp/anfrage.tsq
+          cp checkpoint /tmp/stand
+          openssl ts -query -data /tmp/stand -sha256 -cert -out /tmp/anfrage.tsq
+          erfolg=
           for i in 1 2 3; do
-            curl -fsS -H "Content-Type: application/timestamp-query" --data-binary @/tmp/anfrage.tsq https://freetsa.org/tsr -o "zeitstempel/$tag.tsr" && break
+            if curl -fsS -m 60 -H "Content-Type: application/timestamp-query" --data-binary @/tmp/anfrage.tsq https://freetsa.org/tsr -o /tmp/antwort.tsr &&
+              openssl ts -verify -in /tmp/antwort.tsr -data /tmp/stand \
+                -CAfile zeitstempel/freetsa-cacert.pem -untrusted zeitstempel/freetsa-tsa.crt; then
+              erfolg=1; break
+            fi
             sleep 20
           done
-          openssl ts -verify -in "zeitstempel/$tag.tsr" -data "zeitstempel/$tag.checkpoint" \
-            -CAfile zeitstempel/freetsa-cacert.pem -untrusted zeitstempel/freetsa-tsa.crt
+          if [ -z "$erfolg" ]; then
+            letzter=$(basename "$(ls zeitstempel/*.tsr | sort | tail -n 1)" .tsr)
+            alter=$(( ($(date -u -d "$tag" +%s) - $(date -u -d "$letzter" +%s)) / 86400 ))
+            echo "::warning::Kein Zeitstempel von FreeTSA, der letzte ist vom $letzter ($alter Tage alt)."
+            [ "$alter" -le 7 ] && exit 0
+            exit 1
+          fi
+          cp /tmp/stand "zeitstempel/$tag.checkpoint"
+          cp /tmp/antwort.tsr "zeitstempel/$tag.tsr"
           git add "zeitstempel/$tag.checkpoint" "zeitstempel/$tag.tsr"
           git commit -q -m "Zeitstempel $tag (Stand $(sed -n 2p checkpoint))"
-
-      - name: Hochladen
-        run: git push -q
+          git push -q

@@ -30,6 +30,9 @@ Die GitHub Action [`waechter.yml`](.github/workflows/waechter.yml):
    den Passly gerade zeigt, den bezeugten nicht fort, schlägt die Prüfung fehl.
    Der Zeuge unterschreibt nur, was er selbst nachgerechnet hat.
 
+Ist der Zeitstempeldienst nicht verfügbar, wird der Stand trotzdem gespeichert
+und bezeugt; einzelne Tage können dann ohne Zeitstempel bleiben.
+
 Schlägt eine Prüfung fehl, bleibt der alte Stand hier stehen und der Lauf wird
 rot. Die Git-Historie dieses Repos ist damit ein Protokoll aller Stände, das
 Passly nicht nachträglich ändern kann. Jeder kann es spiegeln.
