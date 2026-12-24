@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Prüfwerkzeug des Passly Registers (docs/plan-passly-register.md, Stufe 5).
+ * Prüfwerkzeug des Passly Registers (docs/plan-passly-register.md).
  * Rechnet alles selbst aus den öffentlichen Dateien nach, mit derselben
  * Implementierung wie Browser und Sequencer (packages/core/src/register.ts,
  * von Node 24 direkt als TypeScript geladen; im Wächter-Repo liegt sie als
@@ -108,7 +108,7 @@ async function nachzaehlen() {
   // … und prüfen, dass der heutige Stand diesen fortsetzt, also nichts davon später verschwand.
   const heute = await R.watchRegister(c, ed, key, dateien(base), { previousNote: d.stand.unterschrieben });
   const t = r.tally;
-  const gezaehlt = { ausgestellt: t.issued, weitergegeben: t.transferred, eingelassen: t.redeemed, widerrufen: t.revoked, wiederGueltig: t.reinstated };
+  const gezaehlt = { ausgestellt: t.issued, weitergegeben: t.transferred, eingelassen: t.redeemed, widerrufen: t.revoked, wiederGueltig: t.reinstated, einlassZurueckgenommen: t.unredeemed };
   const abweichung = Object.entries(gezaehlt).filter(([k, v]) => d.gezaehlt?.[k] !== undefined && d.gezaehlt[k] !== v);
   ausgabe({
     ergebnis: abweichung.length ? 'weicht ab' : 'stimmt',
@@ -116,6 +116,7 @@ async function nachzaehlen() {
     stand: `${zahl(r.checkpoint.size)} Einträge, heute ${zahl(heute.checkpoint.size)} und fortgesetzt`,
     gezaehlt,
     gueltig: t.issued - t.revoked + t.reinstated,
+    eingeloest: t.redeemed - t.unredeemed,
     ...(abweichung.length ? { abweichend_zur_datei: Object.fromEntries(abweichung.map(([k, v]) => [k, `Datei ${d.gezaehlt[k]}, nachgezählt ${v}`])) } : {}),
   });
   if (abweichung.length) process.exitCode = 1;

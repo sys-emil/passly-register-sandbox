@@ -90,9 +90,9 @@ export const TAG_BYTES = 32;
 /** version(1) | kind(1) | ticketTag(32) | nextTag(32) | eventTag(32) | holder(32) | maskedDate(4) */
 export const LEAF_BYTES = 2 + 4 * TAG_BYTES + 4;
 
-export type EntryKind = "issue" | "transfer" | "redeem" | "revoke" | "reinstate";
+export type EntryKind = "issue" | "transfer" | "redeem" | "revoke" | "reinstate" | "unredeem";
 
-const KIND_CODE: Record<EntryKind, number> = { issue: 1, transfer: 2, redeem: 3, revoke: 4, reinstate: 5 };
+const KIND_CODE: Record<EntryKind, number> = { issue: 1, transfer: 2, redeem: 3, revoke: 4, reinstate: 5, unredeem: 6 };
 const KIND_BY_CODE = new Map(Object.entries(KIND_CODE).map(([k, v]) => [v, k as EntryKind]));
 
 /** Welche Felder eine Art traegt; die anderen sind Nullen (eine Kodierung pro Eintrag). */
@@ -189,7 +189,7 @@ export interface EntryInput {
   ticketKey: Uint8Array;
   /** Nur transfer: K_t der neuen Generation. */
   nextTicketKey?: Uint8Array;
-  /** K_e des Events; Saisonpass: issue/transfer/revoke/reinstate mit dem Pass-Schluessel, redeem mit dem des Termins. */
+  /** K_e des Events; Saisonpass: issue/transfer/revoke/reinstate mit dem Pass-Schluessel, redeem/unredeem mit dem des Termins. */
   scopeKey: Uint8Array;
   /** issue: erster Inhaber, transfer: neuer Inhaber. */
   wallet?: string;
@@ -239,14 +239,19 @@ export async function holderMatches(c: RegisterCrypto, leaf: Leaf, index: number
   return bytesEqual(await holderTag(c, ticketKey, index, wallet), leaf.holder);
 }
 
-export interface ScopeTally { issued: number; transferred: number; redeemed: number; revoked: number; reinstated: number }
+/** Reine Zaehler je Eintragsart. Drin sind `redeemed - unredeemed`, gueltig `issued - revoked + reinstated`. */
+export interface ScopeTally { issued: number; transferred: number; redeemed: number; revoked: number; reinstated: number; unredeemed: number }
+
+const TALLY_FIELD: Record<EntryKind, keyof ScopeTally> = {
+  issue: "issued", transfer: "transferred", redeem: "redeemed", revoke: "revoked", reinstate: "reinstated", unredeem: "unredeemed",
+};
+export const emptyTally = (): ScopeTally => ({ issued: 0, transferred: 0, redeemed: 0, revoked: 0, reinstated: 0, unredeemed: 0 });
 
 /** Nachzaehlen mit dem Pruefschluessel: welche Eintraege gehoeren zu diesem Event? */
 export async function tallyScope(c: RegisterCrypto, entries: { index: number; leaf: Leaf }[], scopeKey: Uint8Array): Promise<ScopeTally> {
-  const t: ScopeTally = { issued: 0, transferred: 0, redeemed: 0, revoked: 0, reinstated: 0 };
-  const field: Record<EntryKind, keyof ScopeTally> = { issue: "issued", transfer: "transferred", redeem: "redeemed", revoke: "revoked", reinstate: "reinstated" };
+  const t = emptyTally();
   for (const { index, leaf } of entries) {
-    if (bytesEqual(await eventTag(c, scopeKey, index), leaf.eventTag)) t[field[leaf.kind]]++;
+    if (bytesEqual(await eventTag(c, scopeKey, index), leaf.eventTag)) t[TALLY_FIELD[leaf.kind]]++;
   }
   return t;
 }
@@ -799,7 +804,11 @@ export type TicketStatus = "valid" | "redeemed" | "revoked";
 export interface LifecycleStep {
   index: number;
   kind: EntryKind;
-  /** Nur redeem eines Saisonpasses: welcher Termin (z. B. der eventTag), damit pro Termin einmal gilt. */
+  /**
+   * Nur redeem/unredeem eines Saisonpasses: welcher Termin, damit pro Termin
+   * einmal gilt. Fehlt er bei unredeem (ein Pruefcode sieht den Termin nicht),
+   * nimmt der Schritt den juengsten offenen Einlass zurueck.
+   */
   occasion?: string;
 }
 
@@ -854,6 +863,16 @@ export function replayLifecycle(steps: LifecycleStep[], opts: { pass?: boolean }
         if (!revoked) problems.push(`${at}: nichts zurückzunehmen`);
         revoked = false;
         break;
+      case "unredeem": {
+        // Nur ein bestehender Einlass laesst sich zuruecknehmen; danach darf
+        // genau ein neuer folgen. Sonst waere das ein Weg, zweimal einzulassen.
+        const o = s.occasion ?? [...occasions].at(-1);
+        if (revoked) problems.push(`${at}: Rücknahme nach Widerruf`);
+        else if (opts.pass ? !o || !occasions.has(o) : !redeemed) problems.push(`${at}: kein Einlass zurückzunehmen`);
+        if (o) occasions.delete(o);
+        redeemed = opts.pass ? occasions.size > 0 : false;
+        break;
+      }
     }
   }
   const status: TicketStatus | null = !issued ? null : revoked ? "revoked" : redeemed && !opts.pass ? "redeemed" : "valid";
@@ -876,6 +895,8 @@ export interface CheckedEntry {
 
 export interface TicketCheck {
   checkpoint: Checkpoint;
+  /** Der gepruefte Stand als unterschriebene Notiz, zum Merken fuer den naechsten Besuch. */
+  note: string;
   entries: CheckedEntry[];
   lifecycle: LifecycleResult;
   /** Indizes, die der Server nannte, die aber noch nicht im signierten Stand sind. */
@@ -913,7 +934,7 @@ export interface TicketGeneration {
  * Wirft mit einer lesbaren Meldung, sobald etwas nicht stimmt.
  *
  * Vollstaendigkeit beweist das nicht: verschweigt der Server einen Eintrag,
- * faellt das erst dem Monitor auf, der das ganze Register liest (Stufe 5).
+ * faellt das erst dem Monitor auf, der das ganze Register liest.
  */
 export async function checkTicket(
   c: RegisterCrypto,
@@ -923,10 +944,7 @@ export async function checkTicket(
   generations: TicketGeneration[],
   opts: { wallet?: string; pass?: boolean; earlier?: EarlierCheckpoint[] } = {},
 ): Promise<TicketCheck> {
-  const text = await verifySignedNote(new TextDecoder().decode(await files("checkpoint")), key, verify);
-  if (!text) throw new Error("Die Unterschrift des Registers stimmt nicht.");
-  const checkpoint = parseCheckpoint(text);
-  if (checkpoint.origin !== key.name) throw new Error("Der Stand gehört zu einem anderen Register.");
+  const { checkpoint, note } = await readCheckpoint(verify, key, files);
   const size = checkpoint.size;
   const h = tileRangeHash(c, size, (ref) => files(tilePath(ref)));
   if (size > 0 && !bytesEqual(await h(0, size), checkpoint.root)) throw new Error("Die Dateien passen nicht zum unterschriebenen Stand.");
@@ -987,7 +1005,7 @@ export async function checkTicket(
   const lifecycle = replayLifecycle(sorted.map((e) => ({ index: e.index, kind: e.kind, occasion: opts.pass && e.kind === "redeem" ? `#${e.index}` : undefined })), { pass: opts.pass });
   const last = sorted.at(-1);
   const path = last ? { index: last.index, leafHash: last.leafHash, proof: await inclusionProofFrom(last.index, size, h) } : null;
-  return { checkpoint, entries: sorted.map(({ index, kind, role, date, holderIsYou }) => ({ index, kind, role, date, holderIsYou })), lifecycle, pending, handedOn, path, confirmed };
+  return { checkpoint, note, entries: sorted.map(({ index, kind, role, date, holderIsYou }) => ({ index, kind, role, date, holderIsYou })), lifecycle, pending, handedOn, path, confirmed };
 }
 
 // ---------------------------------------------------------------- Ganzes Register lesen (Nachzaehlen, Waechter)
@@ -1070,13 +1088,12 @@ export async function countScope(
   onProgress?: (done: number, size: number) => void,
 ): Promise<ScopeCount> {
   const { checkpoint, note } = await readCheckpoint(verify, key, files);
-  const tally: ScopeTally = { issued: 0, transferred: 0, redeemed: 0, revoked: 0, reinstated: 0 };
-  const field: Record<EntryKind, keyof ScopeTally> = { issue: "issued", transfer: "transferred", redeem: "redeemed", revoke: "revoked", reinstate: "reinstated" };
+  const tally = emptyTally();
   const mine: { index: number; leaf: Leaf }[] = [];
   await readAllEntries(c, checkpoint, files, (index, leaf) => { mine.push({ index, leaf }); }, onProgress);
   // HMACs erst nach dem Lesen, parallel: der Rand oben muss der Reihe nach laufen, das hier nicht.
   const hits = await Promise.all(mine.map(async ({ index, leaf }) => bytesEqual(await eventTag(c, scopeKey, index), leaf.eventTag)));
-  hits.forEach((hit, i) => { if (hit) tally[field[mine[i].leaf.kind]]++; });
+  hits.forEach((hit, i) => { if (hit) tally[TALLY_FIELD[mine[i].leaf.kind]]++; });
   return { checkpoint, note, tally };
 }
 
@@ -1114,14 +1131,14 @@ export async function watchRegister(
     previous = (await checkContinues(c, verify, key, checkpoint, h, opts.previousNote)).size;
   }
 
-  const kinds: Record<EntryKind, number> = { issue: 0, transfer: 0, redeem: 0, revoke: 0, reinstate: 0 };
+  const kinds: Record<EntryKind, number> = { issue: 0, transfer: 0, redeem: 0, revoke: 0, reinstate: 0, unredeem: 0 };
   if (opts.full) {
     const hashes: Uint8Array[] = [];
     await readAllEntries(c, checkpoint, files, (_i, leaf, hash) => { kinds[leaf.kind]++; hashes.push(hash); }, opts.onProgress);
     // Jede Kachel dieses Stands aus den Eintraegen neu bauen und mit der
     // veroeffentlichten vergleichen. Die Wurzel oben liest nur die Kacheln, die
     // sie braucht; eine gefaelschte untere Kachel faellt sonst erst dem auf,
-    // dessen Beweisweg darueber laeuft (Manipulationstest, Stufe 5).
+    // dessen Beweisweg darueber laeuft (Manipulationstest).
     const { tiles } = await buildTiles(c, 0, size, hashes, new Map());
     for (const t of tiles) {
       if (!bytesEqual(await files(tilePath(t.ref)), t.data)) throw new Error(`Die Kachel ${tilePath(t.ref)} passt nicht zu den Einträgen.`);
